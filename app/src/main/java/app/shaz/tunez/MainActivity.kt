@@ -322,6 +322,8 @@ class MainActivity: AppCompatActivity (), PlaybackCallback
             b.loTbl.removeViews (removedPos, 1)
             for (i in removedPos until b.loTbl.childCount)
                b.loTbl.getChildAt (i).id = i
+            if (b.tvEmpty.visibility != View.VISIBLE)
+               b.tvCount.text = "${b.loTbl.childCount}"
          }
          else {
             selRow?.let { hilite (it, false) }

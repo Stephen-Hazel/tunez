@@ -75,7 +75,8 @@ tree uri kept in prefs (`tree`). `SongStore.kt` wraps it: `scan ()` (one
 `DocumentsContract` query per dir) builds a relative path -> document uri
 map, plus `rename`/`delete`/`openFd`/`readText`/`writeText`. Playback,
 album art, the cast http server, renames n deletes all go thru it.
-`done.txt`, `skip.txt` and `tunez_debug.log` live in `Music/tunez` too.
+`done_<rating>.txt`, `skip.txt` and `tunez_debug.log` live in
+`Music/tunez` too.
 
 **Music files on device** (`/Music/tunez/`): songs (`.mp3`, `.wav`,
 `.flac`, `.ogg` - `SONG_EXTS`) sit in this directory or any (non-hidden)
@@ -91,7 +92,7 @@ appends the subdir path onto `x` with a leading `/` (`1976 High Voltage
 /Live/Encores`). `-` is just a character - it never splits anything.
 Names with no `` ` `` found at startup are taken as all title, unrated:
 `tickName`/`tickFile` rename them on disk to `` name ` new.mp3``
-(done.txt updated to match).
+(done files updated to match).
 Re-rating replaces the last field; unrated songs are written as
 `` ` new``. There's no fixed rating list: `RATINGS` is rebuilt by
 `MusicService.reRate ()` from the distinct suffixes on the files (plus
@@ -114,8 +115,13 @@ If no picks are saved at startup, every rating gets picked.
 **State n where it lives:**
 - `pick` (checked ratings), `shuf` - prefs `"prf"`, saved right away
 - `tree` - prefs, the picked folder's uri (its grant is persisted)
-- `done` - `done.txt` in the folder; songs played this round.  Cleared
-  only when the picks have songs n they've all been played
+- `done` - one `done_<rating>.txt` per rating in the folder (e.g.
+  `done_bSt.txt`); songs of that rating played this round.  When a
+  rating's last undone song gets marked done, only that rating's file
+  is emptied, n in shuf its songs get reshuffled back into `play` past
+  `ppos+2` (`reAdd` - keeps the cast queue valid).  An old single
+  `done.txt` is split into these at startup n deleted.  Rerating a done
+  song moves it to the new rating's file
 - `skip.txt` - append-only log of skipped songs, nothing reads it
 - `play`, `ppos`, `song` - in memory only (the service's playlist)
 
@@ -123,7 +129,8 @@ If no picks are saved at startup, every rating gets picked.
 1. `MainActivity` starts n binds `MusicService`; no saved folder = the
    pick-folder panel, then the picker, then the service gets restarted
 2. service `onCreate` -> `SongStore.saved` -> `scan` -> `tickFile` (old
-   style renames) -> `reRate` -> picks / done loaded -> `rePlay`
+   style renames) -> `reRate` -> picks loaded -> `rePlay` (done files
+   are loaded right after the scan, before `tickFile`)
 3. the service drives the UI thru `PlaybackCallback`: `onPlaylistReady`,
    `onSongChanged`, `onPlayState`, `onAlbumArtChanged`,
    `onCastVolumeChanged`

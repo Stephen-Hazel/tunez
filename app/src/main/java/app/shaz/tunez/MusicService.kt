@@ -76,6 +76,56 @@ const val CAST_QUEUE_LOAD_DEBOUNCE_MS = 400L
 const val CAST_SKIP_POS_THRESHOLD_MS = 1500L
 
 
+fun doneName (r: String) = "done_$r.txt"
+
+
+fun doneRating (fn: String): String?
+// done_bSt.txt -> bSt  (top level files only, else null)
+{  if (fn.contains ("/") || ! fn.startsWith ("done_") ||
+       ! fn.endsWith (".txt"))  return null
+   return fn.removePrefix ("done_").removeSuffix (".txt")
+            .ifEmpty { null }
+}
+
+
+fun splitDone (lines: List<String>): MutableMap<String, MutableSet<String>>
+// an old style single done.txt -> a done set per rating
+{ val m = mutableMapOf<String, MutableSet<String>> ()
+   lines.filter { it.isNotEmpty () }.forEach {
+      m.getOrPut (splitfn (it).dir) { mutableSetOf () }.add (it)
+   }
+   return m
+}
+
+
+fun interleave (buckets: List<List<String>>): MutableList<String>
+// round robin - one off each bucket in turn til they're all empty
+{ val bs  = buckets.filter { it.isNotEmpty () }
+                   .map { it.toMutableList () }.toMutableList ()
+  val out = mutableListOf<String> ()
+   while (bs.isNotEmpty ()) {
+     val i = bs.iterator ()
+      while (i.hasNext ()) {
+        val b = i.next ()
+         out.add (b.removeAt (0))
+         if (b.isEmpty ())  i.remove ()
+      }
+   }
+   return out
+}
+
+
+fun reAddTail (tail: List<String>, add: List<String>): MutableList<String>
+// fold a just reset rating's songs back into the rest of the playlist:
+// rebucket the tail by rating (keepin each one's order), tack the new
+// bucket on last n round robin em like rePlay () does
+{ val bs = tail.groupBy { splitfn (it).dir }.values
+               .toMutableList<List<String>> ()
+   bs.add (add)
+   return interleave (bs)
+}
+
+
 object Dbg
 // permanent on-device log for chasing intermittent bugs (bt/assistant
 // skip weirdness etc) - a plain file survives days between adb
@@ -142,7 +192,8 @@ class MusicService: Service ()
        private set
    var pick = mutableListOf<String> ()
        private set
-   private var done = mutableListOf<String> ()
+   private var done = mutableMapOf<String, MutableSet<String>> ()
+   private var reAdded = false   // advanceLocal () refilled play
    var play = mutableListOf<String> ()
        private set
    var song = ""
@@ -418,7 +469,7 @@ class MusicService: Service ()
          logCastResult ("queueAppendItem",
             client.queueAppendItem (buildCastQueueItem (it), null))
       }
-      callback?.onSongChanged (ppos, ppos)
+      songChanged (ppos)
    }
 
    private fun regCastCb ()
@@ -721,10 +772,8 @@ class MusicService: Service ()
       shuf = p.getBoolean   ("shuf", true)
       pick = p.getStringSet ("pick", emptySet ())?.toMutableList () ?:
                                                                 mutableListOf ()
-   // and our done list so we don't hear ANY repeats
-      done = store?.readText ("done.txt")?.lines ()
-                ?.filter { it.isNotEmpty () }?.toMutableList ()
-             ?: mutableListOf ()
+   // and our done lists (one per rating) so we don't hear ANY repeats
+      loadDone (all)
    // ok, our songs (subdirs too, as relative paths) n bucket by rating
      val fns = all.filter { isSong (it) }.map { tickFile (it) }.sorted ()
       fns.groupBy { splitfn (it).dir }.toSortedMap ().forEach { (d, ls) ->
@@ -1024,37 +1073,16 @@ class MusicService: Service ()
          return
       }
       if (shuf) {
-      // build a shuffled interleaved list per picked dir, minus done songs
+      // build a shuffled interleaved list per picked rating, minus done
+      // songs.  a rating that's all done (but HAS songs) starts over
         val buckets = pick.mapNotNull { p ->
-               mp3.find { it.dir == p }?.fn
-                  ?.filter { !done.contains (it) }
-                  ?.shuffled ()
-                  ?.toMutableList ()
-                  ?.takeIf { it.isNotEmpty () }
-            }.toMutableList ()
-      // only start a new rotation if the picks actually HAVE songs n
-      // they're all done - picks with no songs at all mustn't wipe done
-        val anySongs = pick.any { p ->
-               mp3.find { it.dir == p }?.fn?.isNotEmpty () == true }
-         if (buckets.isEmpty () && anySongs) {
-            done.clear ()
-            saveDone ()
-            pick.forEach { p ->
-               mp3.find { it.dir == p }?.fn
-                  ?.shuffled ()
-                  ?.let { if (it.isNotEmpty ())
-                             buckets.add (it.toMutableList ()) }
+              val fns = mp3.find { it.dir == p }?.fn
+               if (fns.isNullOrEmpty ())  return@mapNotNull null
+              var left = fns.filter { done [p]?.contains (it) != true }
+               if (left.isEmpty ()) { resetDone (p);  left = fns.toList () }
+               left.shuffled ()
             }
-         }
-      // interleave round-robin across buckets
-         while (buckets.isNotEmpty ()) {
-           val it = buckets.iterator ()
-            while (it.hasNext ()) {
-              val bucket = it.next ()
-               play.add (bucket.removeFirst ())
-               if (bucket.isEmpty ())  it.remove ()
-            }
-         }
+         play.addAll (interleave (buckets))
       }
       else {
          pick2play ()
@@ -1100,16 +1128,83 @@ class MusicService: Service ()
          return fn
       }
       Dbg.log ("TunezRate", "tick renamed: $fn -> $tn")
-     val i = done.indexOf (fn)
-      if (i >= 0) { done [i] = tn;  saveDone () }
+     val r = done.keys.find { done [it]?.remove (fn) == true } ?: return tn
+      saveDone (r)
+     val tr = splitfn (tn).dir
+      done.getOrPut (tr) { mutableSetOf () }.add (tn)
+      saveDone (tr)
       return tn
    }
 
 
-   private fun saveDone ()
-   // mirrors 'done' to disk right away so a mid-rotation process kill
-   // doesn't lose which songs we've already heard this cycle
-   {  store?.writeText ("done.txt", done.joinToString ("\n"))
+   private fun loadDone (all: List<String>)
+   // read every done_<rating>.txt.  an old single done.txt gets split
+   // up into those n deleted
+   {  done.clear ()
+      all.forEach { fn ->
+        val r = doneRating (fn) ?: return@forEach
+         done [r] = store?.readText (fn)?.lines ()
+                       ?.filter { it.isNotEmpty () }?.toMutableSet ()
+                    ?: mutableSetOf ()
+      }
+     val old = store?.readText ("done.txt") ?: return
+      splitDone (old.lines ()).forEach { (r, s) ->
+         done.getOrPut (r) { mutableSetOf () }.addAll (s)
+         saveDone (r)
+      }
+      store?.delete ("done.txt")
+      Dbg.log ("TunezSkip", "done.txt split into done_ files for " +
+               done.keys.joinToString (" "))
+   }
+
+
+   private fun saveDone (r: String)
+   // mirrors a rating's done set to disk right away so a mid-rotation
+   // process kill doesn't lose which songs we've already heard this cycle
+   {  store?.writeText (doneName (r), done [r]?.joinToString ("\n") ?: "")
+   }
+
+
+   private fun ratingDone (r: String): Boolean
+   // has every song of this rating been played this round?
+   { val fns = mp3.find { it.dir == r }?.fn ?: return false
+     val d   = done [r] ?: return false
+      return fns.isNotEmpty () && fns.all { d.contains (it) }
+   }
+
+
+   private fun resetDone (r: String)
+   // start rating r's rotation over
+   {  done [r]?.clear ()
+      saveDone (r)
+      Dbg.log ("TunezSkip", "rating $r all done - ${doneName (r)} reset")
+   }
+
+
+   private fun reAdd (r: String)
+   // rating r just got reset - shuffle its songs back into play.  past
+   // ppos+2 tho: casting, the receiver already has ppos n ppos+1 queued
+   // n handleCastQueueAdvance () is bout to append ppos+2
+   { val fns = mp3.find { it.dir == r }?.fn ?: return
+     val add = fns.filter { ! play.contains (it) }.shuffled ()
+      if (add.isEmpty ())  return
+     val at   = minOf (ppos + 3, play.size)
+     val tail = reAddTail (play.subList (at, play.size).toList (), add)
+      play.subList (at, play.size).clear ()
+      play.addAll (tail)
+      reAdded = true
+      Dbg.log ("TunezSkip", "rating $r: ${add.size} songs back in at $at")
+   }
+
+
+   private fun songChanged (removedPos: Int)
+   // tell the ui - the whole list over if advanceLocal () refilled play
+   {  if (reAdded) {
+         reAdded = false
+         callback?.onPlaylistReady (play.toList ())
+         callback?.onSongChanged (-1, ppos)
+      }
+      else  callback?.onSongChanged (removedPos, ppos)
    }
 
 
@@ -1123,11 +1218,18 @@ class MusicService: Service ()
    // shared bookkeeping for a sequential (row==-1) advance: mark the
    // current song done and drop it from play. doesn't touch mplay/cast -
    // callers decide what (if anything) to load next
+   // that was the last undone song of its rating?  just that rating
+   // starts over (n in shuf its songs go back into play)
    { val removedPos = ppos
-      done.add (song)
-      saveDone ()
+     val r = splitfn (song).dir
+      done.getOrPut (r) { mutableSetOf () }.add (song)
+      saveDone (r)
       if (skipped)  logSkip (song)
       play.removeAt (ppos)
+      if (ratingDone (r)) {
+         resetDone (r)
+         if (shuf)  reAdd (r)
+      }
       return removedPos
    }
 
@@ -1205,7 +1307,7 @@ class MusicService: Service ()
       }
       Dbg.log ("TunezSkip",
                "next exit ppos=$ppos playSize=${play.size} song=$song")
-      callback?.onSongChanged (removedPos, ppos)
+      songChanged (removedPos)
    }
 
 
@@ -1259,6 +1361,12 @@ class MusicService: Service ()
       }
       play [ppos] = newFn
       song = newFn
+   // already heard this round?  then it stays heard under its new rating
+      if (done [oldRating]?.remove (oldFn) == true) {
+         saveDone (oldRating)
+         done.getOrPut (rating) { mutableSetOf () }.add (newFn)
+         saveDone (rating)
+      }
       mp3.find { it.dir == oldRating }?.fn?.remove (oldFn)
      var bucket = mp3.find { it.dir == rating }
       if (bucket == null) {
